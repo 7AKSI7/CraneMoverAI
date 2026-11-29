@@ -65,7 +65,7 @@ CraneMoverAI/
 Требуется **Python 3.11** или **3.12** (64-bit) и веб-камера.
 
 ```bash
-git clone <URL_вашего_репозитория>
+git clone https://github.com/7AKSI7/CraneMoverAI
 cd CraneMoverAI
 
 # Создание и активация виртуального окружения (Windows / Git Bash)
