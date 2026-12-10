@@ -11,13 +11,13 @@ from sklearn.model_selection import train_test_split
 import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader, Dataset
-from model import CLASS_NAMES, CraneGestureCNN, IMG_SIZE
+from model import CLASS_NAMES, CraneGestureCNN, IMG_SIZE, gray_to_2ch_tensor
 
 DATASET_DIR = "dataset"
 MODEL_OUT = "models/crane_cnn.pth"
 REPORTS_DIR = "reports"
 
-EPOCHS = 25
+EPOCHS = 30
 BATCH_SIZE = 32
 LEARNING_RATE = 1e-3
 SEED = 42
@@ -54,13 +54,12 @@ class GestureImageDataset(Dataset):
     def __len__(self):
         return len(self.labels)
 
-    def _augment_image(self, img: np.ndarray) -> np.ndarray:
-        # 1. Случайный поворот (±10°) и сдвиг (±7 пикселей).
-        # Горизонтальное отражение НЕ используется, чтобы не перепутать LEFT и RIGHT.
+    def _augment_gray(self, img: np.ndarray) -> np.ndarray:
+        # 1. Случайный поворот (±10°), сдвиг (±7 px) и масштаб (без горизонтального отражения!)
         angle = random.uniform(-10.0, 10.0)
         tx = random.uniform(-7.0, 7.0)
         ty = random.uniform(-7.0, 7.0)
-        scale = random.uniform(0.93, 1.07)
+        scale = random.uniform(0.92, 1.08)
 
         M = cv2.getRotationMatrix2D((IMG_SIZE / 2, IMG_SIZE / 2), angle, scale)
         M[0, 2] += tx
@@ -73,11 +72,30 @@ class GestureImageDataset(Dataset):
         img = np.clip(img.astype(np.float32) * alpha + beta, 0, 255).astype(np.uint8)
         return img
 
+    def _apply_cutout(self, tensor_2ch: torch.Tensor) -> torch.Tensor:
+        """
+        Случайное перекрытие 1–2 прямоугольных областей (Cutout) поверх
+        уже вычисленных каналов Grayscale и Sobel.
+        """
+        if random.random() > 0.65:
+            return tensor_2ch
+
+        num_holes = random.randint(1, 2)
+        for _ in range(num_holes):
+            hole_h = random.randint(12, 24)
+            hole_w = random.randint(12, 24)
+            y1 = random.randint(0, IMG_SIZE - hole_h)
+            x1 = random.randint(0, IMG_SIZE - hole_w)
+            tensor_2ch[:, y1:y1 + hole_h, x1:x1 + hole_w] = 0.0
+        return tensor_2ch
+
     def __getitem__(self, idx: int):
         img = self.images[idx].copy()
         if self.augment:
-            img = self._augment_image(img)
-        tensor = torch.from_numpy((img.astype(np.float32) / 255.0 - 0.5) / 0.5).unsqueeze(0)
+            img = self._augment_gray(img)
+        tensor = gray_to_2ch_tensor(img)
+        if self.augment:
+            tensor = self._apply_cutout(tensor)
         label = torch.tensor(self.labels[idx], dtype=torch.long)
         return tensor, label
 
@@ -85,7 +103,6 @@ class GestureImageDataset(Dataset):
 def save_plots(history: dict, y_true: np.ndarray, y_pred: np.ndarray):
     os.makedirs(REPORTS_DIR, exist_ok=True)
 
-    # 1. График Loss и Accuracy по эпохам
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11, 4.2), dpi=200)
     epochs_range = range(1, len(history["train_loss"]) + 1)
 
@@ -110,7 +127,6 @@ def save_plots(history: dict, y_true: np.ndarray, y_pred: np.ndarray):
     plt.savefig(os.path.join(REPORTS_DIR, "training_curves.png"))
     plt.close()
 
-    # 2. Матрица ошибок (Confusion Matrix)
     cm = confusion_matrix(y_true, y_pred)
     fig, ax = plt.subplots(figsize=(6.5, 5.5), dpi=200)
     im = ax.imshow(cm, cmap="Blues")
@@ -176,7 +192,6 @@ def main():
     best_val_acc = 0.0
 
     for epoch in range(1, EPOCHS + 1):
-        # --- Train ---
         model.train()
         tr_loss, tr_correct, tr_total = 0.0, 0, 0
         for bx, by in train_loader:
@@ -191,7 +206,6 @@ def main():
             tr_correct += (logits.argmax(dim=1) == by).sum().item()
             tr_total += by.size(0)
 
-        # --- Validation ---
         model.eval()
         va_loss, va_correct, va_total = 0.0, 0, 0
         with torch.no_grad():
@@ -222,7 +236,6 @@ def main():
               f"Train Loss: {t_loss:.4f}, Acc: {t_acc:.3f} | "
               f"Val Loss: {v_loss:.4f}, Acc: {v_acc:.3f}")
 
-    # Финальная оценка лучшей модели
     model.load_state_dict(torch.load(MODEL_OUT, map_location=device))
     model.eval()
     all_preds, all_targets = [], []

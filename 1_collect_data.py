@@ -2,11 +2,11 @@
 import os
 import time
 import cv2
-from model import CLASS_NAMES, get_roi_box, preprocess_frame
+from model import CLASS_NAMES, compute_sobel_channel, get_roi_box, preprocess_frame
 
 DATASET_DIR = "dataset"
-RECORD_INTERVAL = 0.06  # Пауза между кадрами при удержании клавиши (сек)
-UNDO_BATCH = 15         # Сколько последних кадров удаляет Backspace
+RECORD_INTERVAL = 0.20  # 5 кадров/сек, чтобы соседние снимки не дублировались
+UNDO_BATCH = 10         # Сколько последних кадров удаляет Backspace
 
 
 def get_class_dir(idx: int) -> str:
@@ -39,6 +39,7 @@ def main():
 
             frame = cv2.flip(frame, 1)
             processed = preprocess_frame(frame)
+            sobel_vis = compute_sobel_channel(processed)
             x1, y1, x2, y2 = get_roi_box(frame.shape)
 
             key = cv2.waitKey(1) & 0xFF
@@ -69,19 +70,24 @@ def main():
                     counts[cls_idx] += 1
                     last_save_time = now
 
-            # Отрисовка рамки рабочей области
+            # Рамка рабочей области
             cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 220, 0), 2)
 
-            # Предпросмотр 96x96 (то, что видит нейросеть) в правом верхнем углу
-            preview = cv2.cvtColor(processed, cv2.COLOR_GRAY2BGR)
-            preview = cv2.resize(preview, (130, 130), interpolation=cv2.INTER_NEAREST)
+            # Предпросмотр 2 каналов (Grayscale и Sobel) в правом верхнем углу
             h, w = frame.shape[:2]
-            frame[10:140, w - 140:w - 10] = preview
-            cv2.rectangle(frame, (w - 140, 10), (w - 10, 140), (255, 255, 255), 1)
+            prev_gray = cv2.resize(cv2.cvtColor(processed, cv2.COLOR_GRAY2BGR), (110, 110), interpolation=cv2.INTER_NEAREST)
+            prev_sobel = cv2.resize(cv2.cvtColor(sobel_vis, cv2.COLOR_GRAY2BGR), (110, 110), interpolation=cv2.INTER_NEAREST)
+
+            frame[10:120, w - 230:w - 120] = prev_gray
+            frame[10:120, w - 115:w - 5] = prev_sobel
+            cv2.rectangle(frame, (w - 230, 10), (w - 120, 120), (255, 255, 255), 1)
+            cv2.rectangle(frame, (w - 115, 10), (w - 5, 120), (0, 255, 255), 1)
+            cv2.putText(frame, "GRAY", (w - 225, 136), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1)
+            cv2.putText(frame, "SOBEL", (w - 110, 136), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 255, 255), 1)
 
             # Текстовый HUD
-            cv2.putText(frame, "Hold 0-5: record | Backspace: undo | Q: quit",
-                        (10, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
+            cv2.putText(frame, "Hold 0-5: record (5 FPS) | Backspace: undo | Q: quit",
+                        (10, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (255, 255, 255), 2)
             y_pos = 54
             for idx, name in enumerate(CLASS_NAMES):
                 cv2.putText(frame, f"[{idx}] {name}: {counts[idx]}",
