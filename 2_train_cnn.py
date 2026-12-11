@@ -7,7 +7,6 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 from sklearn.metrics import classification_report, confusion_matrix
-from sklearn.model_selection import train_test_split
 import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader, Dataset
@@ -17,10 +16,15 @@ DATASET_DIR = "dataset"
 MODEL_OUT = "models/crane_cnn.pth"
 REPORTS_DIR = "reports"
 
-EPOCHS = 30
+EPOCHS = 35
 BATCH_SIZE = 32
 LEARNING_RATE = 1e-3
 SEED = 42
+
+# Настройки честного посерийного разбиения
+BURST_SIZE = 30
+VAL_PER_BURST = 5
+VAL_SPLIT_MODE = "slice_each_burst"  # "slice_each_burst" или "whole_last_burst"
 
 
 def set_seed(seed: int = SEED):
@@ -39,10 +43,43 @@ def load_dataset():
             if fname.endswith(".png"):
                 img = cv2.imread(os.path.join(folder, fname), cv2.IMREAD_GRAYSCALE)
                 if img is not None:
-                    img = cv2.resize(img, (IMG_SIZE, IMG_SIZE))
+                    img = cv2.resize(img, (IMG_SIZE, IMG_SIZE), interpolation=cv2.INTER_AREA)
                     images.append(img)
                     labels.append(idx)
     return np.array(images, dtype=np.uint8), np.array(labels, dtype=np.int64)
+
+
+def split_by_bursts(
+    X: np.ndarray,
+    y: np.ndarray,
+    burst_size: int = BURST_SIZE,
+    val_per_burst: int = VAL_PER_BURST,
+    mode: str = VAL_SPLIT_MODE,
+):
+    """
+    Идёт по каждому классу с шагом burst_size (30 кадров) и отделяет валидационные кадры,
+    удаляя их из обучающей выборки.
+    """
+    train_idx, val_idx = [], []
+
+    for cls_id in np.unique(y):
+        cls_indices = np.where(y == cls_id)[0]
+        n = len(cls_indices)
+
+        if mode == "whole_last_burst" and n >= burst_size * 2:
+            val_idx.extend(cls_indices[-burst_size:].tolist())
+            train_idx.extend(cls_indices[:-burst_size].tolist())
+        else:
+            for start in range(0, n, burst_size):
+                chunk = cls_indices[start:start + burst_size]
+                if len(chunk) <= val_per_burst:
+                    train_idx.extend(chunk.tolist())
+                else:
+                    # Забираем непрерывный отрезок из конца каждой серии
+                    val_idx.extend(chunk[-val_per_burst:].tolist())
+                    train_idx.extend(chunk[:-val_per_burst].tolist())
+
+    return X[train_idx], X[val_idx], y[train_idx], y[val_idx]
 
 
 class GestureImageDataset(Dataset):
@@ -55,47 +92,36 @@ class GestureImageDataset(Dataset):
         return len(self.labels)
 
     def _augment_gray(self, img: np.ndarray) -> np.ndarray:
-        # 1. Случайный поворот (±10°), сдвиг (±7 px) и масштаб (без горизонтального отражения!)
-        angle = random.uniform(-10.0, 10.0)
-        tx = random.uniform(-7.0, 7.0)
-        ty = random.uniform(-7.0, 7.0)
-        scale = random.uniform(0.92, 1.08)
+        # 1. Усиленная аффинная геометрия (поворот ±12°, сдвиг ±10 px, масштаб 0.85..1.15)
+        # Горизонтальный flip запрещён, чтобы не путать left и right!
+        angle = random.uniform(-12.0, 12.0)
+        tx = random.uniform(-10.0, 10.0)
+        ty = random.uniform(-10.0, 10.0)
+        scale = random.uniform(0.85, 1.15)
 
         M = cv2.getRotationMatrix2D((IMG_SIZE / 2, IMG_SIZE / 2), angle, scale)
         M[0, 2] += tx
         M[1, 2] += ty
         img = cv2.warpAffine(img, M, (IMG_SIZE, IMG_SIZE), borderMode=cv2.BORDER_REFLECT_101)
 
-        # 2. Случайное колебание яркости и контраста
-        alpha = random.uniform(0.85, 1.15)
-        beta = random.uniform(-14.0, 14.0)
-        img = np.clip(img.astype(np.float32) * alpha + beta, 0, 255).astype(np.uint8)
-        return img
+        # 2. Усиленные колебания контраста и яркости
+        alpha = random.uniform(0.80, 1.20)
+        beta = random.uniform(-18.0, 18.0)
+        img_f = img.astype(np.float32) * alpha + beta
 
-    def _apply_cutout(self, tensor_2ch: torch.Tensor) -> torch.Tensor:
-        """
-        Случайное перекрытие 1–2 прямоугольных областей (Cutout) поверх
-        уже вычисленных каналов Grayscale и Sobel.
-        """
-        if random.random() > 0.65:
-            return tensor_2ch
+        # 3. Лёгкий шум матрицы веб-камеры (с вероятностью 50%)
+        if random.random() < 0.5:
+            sigma = random.uniform(1.5, 4.5)
+            noise = np.random.normal(0.0, sigma, img_f.shape).astype(np.float32)
+            img_f += noise
 
-        num_holes = random.randint(1, 2)
-        for _ in range(num_holes):
-            hole_h = random.randint(12, 24)
-            hole_w = random.randint(12, 24)
-            y1 = random.randint(0, IMG_SIZE - hole_h)
-            x1 = random.randint(0, IMG_SIZE - hole_w)
-            tensor_2ch[:, y1:y1 + hole_h, x1:x1 + hole_w] = 0.0
-        return tensor_2ch
+        return np.clip(img_f, 0, 255).astype(np.uint8)
 
     def __getitem__(self, idx: int):
         img = self.images[idx].copy()
         if self.augment:
             img = self._augment_gray(img)
         tensor = gray_to_2ch_tensor(img)
-        if self.augment:
-            tensor = self._apply_cutout(tensor)
         label = torch.tensor(self.labels[idx], dtype=torch.long)
         return tensor, label
 
@@ -166,16 +192,23 @@ def main():
         print("Ошибка: слишком мало изображений в dataset/. Сначала запустите 1_collect_data.py")
         return
 
-    print(f"Загружено изображений: {len(y)} (по классам: {np.bincount(y).tolist()})")
+    print(f"Всего загружено изображений: {len(y)} (по классам: {np.bincount(y).tolist()})")
 
-    X_train, X_val, y_train, y_val = train_test_split(
-        X, y, test_size=0.2, random_state=SEED, stratify=y
+    X_train, X_val, y_train, y_val = split_by_bursts(
+        X, y, burst_size=BURST_SIZE, val_per_burst=VAL_PER_BURST, mode=VAL_SPLIT_MODE
     )
+    print(f"Режим разбиения: {VAL_SPLIT_MODE} | Train: {len(y_train)} | Val: {len(y_val)}")
 
-    train_loader = DataLoader(GestureImageDataset(X_train, y_train, augment=True),
-                              batch_size=BATCH_SIZE, shuffle=True)
-    val_loader = DataLoader(GestureImageDataset(X_val, y_val, augment=False),
-                            batch_size=BATCH_SIZE, shuffle=False)
+    train_loader = DataLoader(
+        GestureImageDataset(X_train, y_train, augment=True),
+        batch_size=BATCH_SIZE,
+        shuffle=True,
+    )
+    val_loader = DataLoader(
+        GestureImageDataset(X_val, y_val, augment=False),
+        batch_size=BATCH_SIZE,
+        shuffle=False,
+    )
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Обучение на устройстве: {device}")
@@ -186,10 +219,13 @@ def main():
 
     criterion = nn.CrossEntropyLoss()
     optimizer = torch.optim.Adam(model.parameters(), lr=LEARNING_RATE, weight_decay=1e-4)
-    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode="max", factor=0.5, patience=4)
+    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
+        optimizer, mode="max", factor=0.5, patience=4
+    )
 
     history = {"train_loss": [], "val_loss": [], "train_acc": [], "val_acc": []}
     best_val_acc = 0.0
+    best_val_loss = float("inf")
 
     for epoch in range(1, EPOCHS + 1):
         model.train()
@@ -228,13 +264,17 @@ def main():
         history["val_acc"].append(v_acc)
         scheduler.step(v_acc)
 
-        if v_acc >= best_val_acc:
+        # Сохраняем лучшую модель по точности, а при равной точности — по минимальному Val Loss
+        if (v_acc > best_val_acc) or (np.isclose(v_acc, best_val_acc) and v_loss <= best_val_loss):
             best_val_acc = v_acc
+            best_val_loss = v_loss
             torch.save(model.state_dict(), MODEL_OUT)
 
-        print(f"Epoch [{epoch:02d}/{EPOCHS}] | "
-              f"Train Loss: {t_loss:.4f}, Acc: {t_acc:.3f} | "
-              f"Val Loss: {v_loss:.4f}, Acc: {v_acc:.3f}")
+        print(
+            f"Epoch [{epoch:02d}/{EPOCHS}] | "
+            f"Train Loss: {t_loss:.4f}, Acc: {t_acc:.3f} | "
+            f"Val Loss: {v_loss:.4f}, Acc: {v_acc:.3f}"
+        )
 
     model.load_state_dict(torch.load(MODEL_OUT, map_location=device))
     model.eval()
