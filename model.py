@@ -25,6 +25,18 @@ def preprocess_frame(frame: np.ndarray) -> np.ndarray:
     return cv2.resize(gray, (IMG_SIZE, IMG_SIZE), interpolation=cv2.INTER_AREA)
 
 
+def compute_sobel_channel(gray_img: np.ndarray) -> np.ndarray:
+    """Вычисляет карту контуров (Gaussian Blur 5x5 + модуль градиента Собеля) в диапазоне [0, 255]."""
+    blurred = cv2.GaussianBlur(gray_img, (5, 5), 1.2)
+    gx = cv2.Sobel(blurred, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(blurred, cv2.CV_32F, 0, 1, ksize=3)
+    mag = cv2.magnitude(gx, gy)
+    max_val = float(mag.max())
+    if max_val > 1e-6:
+        return np.clip((mag / max_val) * 255.0, 0, 255).astype(np.uint8)
+    return np.zeros_like(gray_img, dtype=np.uint8)
+
+
 def gray_to_2ch_tensor(gray_img: np.ndarray) -> torch.Tensor:
     """Формирует 2-канальный тензор [CLAHE, Gauss+Sobel] размером (2, 96, 96) в диапазоне [-1, 1]."""
     if gray_img.shape != (IMG_SIZE, IMG_SIZE):
@@ -35,15 +47,7 @@ def gray_to_2ch_tensor(gray_img: np.ndarray) -> torch.Tensor:
     ch0 = clahe.apply(gray_img)
 
     # Канал 1: гауссово сглаживание + модуль градиента Собеля
-    blurred = cv2.GaussianBlur(gray_img, (5, 5), 1.2)
-    gx = cv2.Sobel(blurred, cv2.CV_32F, 1, 0, ksize=3)
-    gy = cv2.Sobel(blurred, cv2.CV_32F, 0, 1, ksize=3)
-    mag = cv2.magnitude(gx, gy)
-    max_val = float(mag.max())
-    if max_val > 1e-6:
-        ch1 = np.clip((mag / max_val) * 255.0, 0, 255).astype(np.uint8)
-    else:
-        ch1 = np.zeros_like(gray_img, dtype=np.uint8)
+    ch1 = compute_sobel_channel(gray_img)
 
     stacked = np.stack([ch0, ch1], axis=0).astype(np.float32)
     stacked = (stacked / 255.0 - 0.5) / 0.5
